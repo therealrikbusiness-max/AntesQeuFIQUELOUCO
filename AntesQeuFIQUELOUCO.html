@@ -1,0 +1,689 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+  <meta charset="UTF-8"/>
+  <title>AntesQeUFIQUELOUCO — O Jogo</title>
+  <style>
+    * { margin: 0; padding: 0; box-sizing: border-box; }
+    body { background: #000; display: flex; flex-direction: column; align-items: center; justify-content: center; min-height: 100vh; font-family: monospace; }
+    #info { color: #333; font-size: 10px; margin-top: 8px; letter-spacing: 2px; }
+  </style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<div id="info">WASD / SETAS — mover | chegar na porta — fugir da mente</div>
+<script>
+var W = 600, H = 600;
+var TILE = 40;
+var COLS = 15, ROWS = 15;
+var canvas = document.getElementById("c");
+canvas.width = W; canvas.height = H;
+var g = canvas.getContext("2d");
+
+// ── MAPA ─────────────────────────────────────────────────────
+// 0=chão 1=parede 2=porta(saída) 3=fita cassete(coletar) 4=microfone
+var map = [
+  [1,1,1,1,1,1,1,1,1,1,1,1,1,1,1],
+  [1,0,0,0,1,0,0,0,0,0,0,1,0,0,1],
+  [1,0,1,0,1,0,1,0,1,0,1,1,0,1,1],
+  [1,0,1,0,0,0,1,0,0,0,0,0,0,0,1],
+  [1,0,1,1,1,0,1,1,1,0,1,1,1,0,1],
+  [1,0,0,0,0,0,0,3,0,0,0,0,0,0,1],
+  [1,1,1,0,1,1,0,0,0,1,1,0,1,1,1],
+  [1,0,0,0,0,0,0,4,0,0,0,0,0,0,1],
+  [1,0,1,1,1,0,1,0,1,1,0,1,1,0,1],
+  [1,0,0,3,0,0,0,0,0,0,0,0,0,0,1],
+  [1,1,0,1,1,1,0,1,0,1,1,1,0,1,1],
+  [1,0,0,0,0,0,0,0,0,0,3,0,0,0,1],
+  [1,0,1,1,0,1,1,0,1,1,0,1,1,0,1],
+  [1,0,0,0,0,0,0,0,0,0,0,0,0,0,1],
+  [1,1,1,1,1,1,1,2,1,1,1,1,1,1,1]
+];
+
+// ── ESTADO ───────────────────────────────────────────────────
+var state = "menu"; // menu | playing | win | dead
+var score = 0;
+var fitas = 0; // fitas coletadas (total 3)
+var sanidade = 100; // vai caindo com o tempo e ao se aproximar da sombra
+var moveDelay = 0;
+var keys = {};
+var msgTimer = 0, msg = "", msgColor = "#ffe050";
+var frameCount = 0;
+var micAtivado = false;
+
+// ── PLAYER ───────────────────────────────────────────────────
+var player = { x: 1, y: 1 };
+
+// ── SOMBRA (o inquilino) ──────────────────────────────────────
+var shadow = {
+  x: 13, y: 13,    // começa longe
+  rx: 13*40+20,    // posição real em pixels (para movimento suave)
+  ry: 13*40+20,
+  speed: 0.4,      // velocidade base
+  phase: 0,        // fase do movimento errático
+  aggro: false     // fica mais rápido depois de coletar fitas
+};
+
+// ── PARTÍCULAS ────────────────────────────────────────────────
+var particles = [];
+
+function spawnParticles(x, y, color, n) {
+  for (var i = 0; i < n; i++) {
+    particles.push({
+      x: x, y: y,
+      vx: (Math.random()-0.5)*3,
+      vy: (Math.random()-0.5)*3,
+      life: 1,
+      color: color,
+      size: Math.random()*4+1
+    });
+  }
+}
+
+// ── HELPERS ──────────────────────────────────────────────────
+function isWalkable(tx, ty) {
+  if (tx<0||ty<0||tx>=COLS||ty>=ROWS) return false;
+  return map[ty][tx] !== 1;
+}
+
+function showMsg(m, c) {
+  msg = m; msgTimer = 22;
+  msgColor = c || "#ffe050";
+}
+
+function dist(ax, ay, bx, by) {
+  return Math.sqrt((ax-bx)*(ax-bx)+(ay-by)*(ay-by));
+}
+
+// ── PATHFINDING SIMPLES (BFS) para a sombra ──────────────────
+function bfsNext(sx, sy, tx, ty) {
+  if (sx===tx && sy===ty) return null;
+  var visited = {};
+  var queue = [{x:sx, y:sy, path:[]}];
+  visited[sx+","+sy] = true;
+  var dirs = [{dx:0,dy:-1},{dx:0,dy:1},{dx:-1,dy:0},{dx:1,dy:0}];
+  while (queue.length > 0) {
+    var cur = queue.shift();
+    for (var i=0; i<dirs.length; i++) {
+      var nx = cur.x+dirs[i].dx;
+      var ny = cur.y+dirs[i].dy;
+      var key = nx+","+ny;
+      if (!visited[key] && isWalkable(nx,ny)) {
+        var newPath = cur.path.concat({x:nx,y:ny});
+        if (nx===tx && ny===ty) return newPath[0] || {x:nx,y:ny};
+        visited[key] = true;
+        queue.push({x:nx,y:ny,path:newPath});
+      }
+    }
+  }
+  return null;
+}
+
+// ── UPDATE ────────────────────────────────────────────────────
+function update() {
+  if (state !== "playing") return;
+  frameCount++;
+
+  // ── input player ──
+  if (moveDelay > 0) {
+    moveDelay--;
+  } else {
+    var nx = player.x, ny = player.y;
+    if (keys["w"]||keys["W"]||keys["ArrowUp"])    ny--;
+    if (keys["s"]||keys["S"]||keys["ArrowDown"])  ny++;
+    if (keys["a"]||keys["A"]||keys["ArrowLeft"])  nx--;
+    if (keys["d"]||keys["D"]||keys["ArrowRight"]) nx++;
+
+    if ((nx!==player.x||ny!==player.y) && isWalkable(nx,ny)) {
+      player.x = nx; player.y = ny;
+      checkTile();
+      moveDelay = 4;
+    }
+  }
+
+  // ── sombra persegue com BFS a cada 8 frames ──
+  if (frameCount % 8 === 0) {
+    var spd = shadow.aggro ? 1 : (frameCount % 16 === 0 ? 1 : 0);
+    // sombra move 1 tile a cada N frames
+    var interval = shadow.aggro ? 8 : 20;
+    if (frameCount % interval === 0) {
+      var next = bfsNext(shadow.x, shadow.y, player.x, player.y);
+      if (next) {
+        shadow.x = next.x;
+        shadow.y = next.y;
+      }
+    }
+  }
+
+  // posição real da sombra (suaviza movimento)
+  shadow.rx += ((shadow.x*TILE+TILE/2) - shadow.rx) * 0.12;
+  shadow.ry += ((shadow.y*TILE+TILE/2) - shadow.ry) * 0.12;
+
+  // ── sanidade cai com o tempo ──
+  if (frameCount % 60 === 0) sanidade = Math.max(0, sanidade-1);
+
+  // ── sanidade cai mais perto da sombra ──
+  var d = dist(player.x, player.y, shadow.x, shadow.y);
+  if (d < 4) sanidade = Math.max(0, sanidade - (4-d)*0.08);
+  if (d < 2) sanidade = Math.max(0, sanidade - 0.4);
+
+  // ── sombra alcança player ──
+  if (shadow.x===player.x && shadow.y===player.y) {
+    sanidade = Math.max(0, sanidade-20);
+    showMsg("ELE TE ENCONTROU", "#ff3030");
+    spawnParticles(player.x*TILE+20, player.y*TILE+20, "#800040", 20);
+    // empurra player
+    var bx = player.x + (player.x > shadow.x ? 1 : -1);
+    var by = player.y + (player.y > shadow.y ? 1 : -1);
+    if (isWalkable(bx, player.y)) player.x = bx;
+    else if (isWalkable(player.x, by)) player.y = by;
+  }
+
+  if (sanidade <= 0) { state = "dead"; return; }
+
+  // ── partículas ──
+  for (var i = particles.length-1; i >= 0; i--) {
+    var p = particles[i];
+    p.x += p.vx; p.y += p.vy;
+    p.life -= 0.04;
+    p.vx *= 0.95; p.vy *= 0.95;
+    if (p.life <= 0) particles.splice(i,1);
+  }
+
+  if (msgTimer > 0) msgTimer--;
+}
+
+function checkTile() {
+  var t = map[player.y][player.x];
+
+  if (t === 2) {
+    // porta — só pode sair se coletou pelo menos 1 fita
+    if (fitas > 0) {
+      state = "win";
+    } else {
+      showMsg("COLETE UMA FITA PRIMEIRO", "#ff8030");
+    }
+  }
+
+  if (t === 3) {
+    map[player.y][player.x] = 0;
+    fitas++;
+    score += 100;
+    shadow.aggro = fitas >= 2;
+    spawnParticles(player.x*TILE+20, player.y*TILE+20, "#80c0ff", 15);
+    showMsg("FITA COLETADA — ELE FICOU MAIS RÁPIDO", "#80c0ff");
+  }
+
+  if (t === 4 && !micAtivado) {
+    micAtivado = true;
+    score += 50;
+    showMsg("\"TEM UM INQUILINO CHATO MORANDO NA MINHA MENTE\"", "#c080ff");
+    spawnParticles(player.x*TILE+20, player.y*TILE+20, "#c080ff", 25);
+  }
+}
+
+// ── RENDER ────────────────────────────────────────────────────
+function drawMap() {
+  for (var row=0; row<ROWS; row++) {
+    for (var col=0; col<COLS; col++) {
+      var x=col*TILE, y=row*TILE, t=map[row][col];
+
+      if (t===1) {
+        // parede
+        g.fillStyle="#1a1210";
+        g.fillRect(x,y,TILE,TILE);
+        g.fillStyle="#2a1e18";
+        g.fillRect(x,y,TILE,5);
+        // textura
+        g.strokeStyle="#0f0b08";
+        g.lineWidth=1;
+        g.strokeRect(x,y,TILE,TILE);
+      } else {
+        // chão — tábuas
+        var shade = (row+col)%2===0 ? "#16100c" : "#130e0a";
+        g.fillStyle=shade;
+        g.fillRect(x,y,TILE,TILE);
+        g.strokeStyle="#1f1610";
+        g.lineWidth=0.5;
+        g.strokeRect(x,y,TILE,TILE);
+        // linha de tábua
+        g.strokeStyle="#0d0908";
+        g.lineWidth=0.5;
+        g.beginPath();
+        g.moveTo(x,y+TILE/2);
+        g.lineTo(x+TILE,y+TILE/2);
+        g.stroke();
+
+        if (t===2) {
+          // porta
+          var grd = g.createRadialGradient(x+TILE/2,y+TILE/2,2,x+TILE/2,y+TILE/2,TILE/2);
+          grd.addColorStop(0,"rgba(255,200,80,0.5)");
+          grd.addColorStop(1,"rgba(255,200,80,0)");
+          g.fillStyle=grd;
+          g.fillRect(x,y,TILE,TILE);
+          g.fillStyle="#ddc040";
+          g.font="bold 8px monospace";
+          g.textAlign="center";
+          g.fillText("PORTA",x+TILE/2,y+TILE/2+3);
+          g.textAlign="left";
+          // fresta de luz
+          g.strokeStyle="rgba(255,230,120,0.6)";
+          g.lineWidth=2;
+          g.beginPath();
+          g.moveTo(x+4,y+TILE-4);
+          g.lineTo(x+TILE-4,y+TILE-4);
+          g.stroke();
+        }
+
+        if (t===3) {
+          // fita cassete
+          g.fillStyle="#4080c0";
+          g.beginPath();
+          g.roundRect(x+10,y+13,TILE-20,TILE-26,3);
+          g.fill();
+          g.fillStyle="#80b0e0";
+          g.fillRect(x+13,y+16,TILE-26,6);
+          g.fillStyle="#1a3050";
+          g.beginPath();
+          g.arc(x+TILE/2-5,y+TILE/2+4,4,0,Math.PI*2);
+          g.arc(x+TILE/2+5,y+TILE/2+4,4,0,Math.PI*2);
+          g.fill();
+          // brilho pulsante
+          var pulse = Math.sin(frameCount*0.1)*0.3+0.7;
+          g.strokeStyle="rgba(100,180,255,"+pulse+")";
+          g.lineWidth=1;
+          g.strokeRect(x+8,y+11,TILE-16,TILE-22);
+        }
+
+        if (t===4) {
+          // microfone
+          g.strokeStyle = micAtivado ? "#c080ff" : "#808080";
+          g.lineWidth=1.5;
+          g.beginPath();
+          g.moveTo(x+TILE/2,y+TILE/2+8);
+          g.lineTo(x+TILE/2,y+TILE/2-12);
+          g.stroke();
+          g.lineWidth=0.8;
+          g.beginPath();
+          g.moveTo(x+TILE/2-8,y+TILE/2+8);
+          g.lineTo(x+TILE/2+8,y+TILE/2+8);
+          g.stroke();
+          g.fillStyle= micAtivado ? "#c080ff" : "#909090";
+          g.beginPath();
+          g.ellipse(x+TILE/2,y+TILE/2-14,5,8,0,0,Math.PI*2);
+          g.fill();
+          if (micAtivado) {
+            var mp = Math.sin(frameCount*0.15)*0.4+0.6;
+            g.strokeStyle="rgba(192,128,255,"+mp+")";
+            g.lineWidth=1;
+            g.beginPath();
+            g.ellipse(x+TILE/2,y+TILE/2-14,10,14,0,0,Math.PI*2);
+            g.stroke();
+          }
+        }
+      }
+    }
+  }
+}
+
+function drawShadow() {
+  var sx = shadow.rx, sy = shadow.ry;
+  var pulse = Math.sin(frameCount*0.08)*0.4+0.6;
+  var d = dist(player.x*TILE+TILE/2, player.y*TILE+TILE/2, sx, sy);
+  var proximity = Math.max(0, 1 - d/200);
+
+  // aura externa
+  for (var i=5;i>=1;i--) {
+    var r = 18+i*8;
+    var a = (proximity*0.4+0.1) * (i/5) * pulse;
+    g.fillStyle="rgba(120,0,180,"+a+")";
+    g.beginPath();
+    g.ellipse(sx, sy, r*1.2, r, 0, 0, Math.PI*2);
+    g.fill();
+  }
+
+  // sombra do corpo no chão
+  g.fillStyle="rgba(0,0,0,0.5)";
+  g.beginPath();
+  g.ellipse(sx+4, sy+8, 14, 6, 0, 0, Math.PI*2);
+  g.fill();
+
+  // corpo — forma humana vista de cima, mas distorcida
+  g.fillStyle="rgba(8,4,14,0.95)";
+  g.beginPath();
+  g.ellipse(sx, sy, 10, 13, 0, 0, Math.PI*2);
+  g.fill();
+
+  // cabeça
+  g.fillStyle="rgba(12,6,20,0.95)";
+  g.beginPath();
+  g.ellipse(sx, sy-14, 8, 8, 0, 0, Math.PI*2);
+  g.fill();
+
+  // fone (detalhe — é o antigo eu)
+  g.strokeStyle="rgba(80,20,120,0.8)";
+  g.lineWidth=2;
+  g.beginPath();
+  g.arc(sx, sy-14, 11, Math.PI, 0);
+  g.stroke();
+
+  // olhos — dois pontos roxos que brilham
+  var eyeGlow = Math.sin(frameCount*0.12)*0.5+0.5;
+  g.fillStyle="rgba(180,80,255,"+(0.6+eyeGlow*0.4)+")";
+  g.beginPath();
+  g.arc(sx-4, sy-15, 2, 0, Math.PI*2);
+  g.fill();
+  g.beginPath();
+  g.arc(sx+4, sy-15, 2, 0, Math.PI*2);
+  g.fill();
+
+  // fio tracejado até o player quando perto
+  var pd = dist(player.x*TILE+TILE/2, player.y*TILE+TILE/2, sx, sy);
+  if (pd < 160) {
+    var la = (1-pd/160)*0.4;
+    g.strokeStyle="rgba(160,80,220,"+la+")";
+    g.lineWidth=0.8;
+    g.setLineDash([4,8]);
+    g.beginPath();
+    g.moveTo(sx, sy);
+    g.lineTo(player.x*TILE+TILE/2, player.y*TILE+TILE/2);
+    g.stroke();
+    g.setLineDash([]);
+  }
+}
+
+function drawPlayer() {
+  var x = player.x*TILE, y = player.y*TILE;
+  var cx = x+TILE/2, cy = y+TILE/2;
+
+  // sombra no chão
+  g.fillStyle="rgba(0,0,0,0.5)";
+  g.beginPath();
+  g.ellipse(cx+3, cy+10, 13, 5, 0, 0, Math.PI*2);
+  g.fill();
+
+  // corpo
+  g.fillStyle="#3a78b0";
+  g.beginPath();
+  g.roundRect(x+11,y+18,22,18,4);
+  g.fill();
+
+  // cabeça
+  g.fillStyle="#c8905a";
+  g.beginPath();
+  g.ellipse(cx, y+12, 9, 10, 0, 0, Math.PI*2);
+  g.fill();
+
+  // fone
+  g.strokeStyle="#282020";
+  g.lineWidth=2.5;
+  g.beginPath();
+  g.arc(cx, y+12, 11, Math.PI, 0);
+  g.stroke();
+  g.fillStyle="#1e1818";
+  g.beginPath();
+  g.ellipse(cx-11, y+12, 3, 4, 0, 0, Math.PI*2);
+  g.ellipse(cx+11, y+12, 3, 4, 0, 0, Math.PI*2);
+  g.fill();
+
+  // REC piscando no player
+  var recOn = Math.floor(frameCount/10)%2===0;
+  if (recOn) {
+    g.fillStyle="#ff2020";
+    g.beginPath();
+    g.arc(x+TILE-6, y+6, 3, 0, Math.PI*2);
+    g.fill();
+  }
+}
+
+function drawParticles() {
+  for (var i=0; i<particles.length; i++) {
+    var p = particles[i];
+    g.globalAlpha = p.life;
+    g.fillStyle = p.color;
+    g.beginPath();
+    g.arc(p.x, p.y, p.size, 0, Math.PI*2);
+    g.fill();
+  }
+  g.globalAlpha = 1;
+}
+
+function drawHUD() {
+  // fundo HUD
+  g.fillStyle="rgba(0,0,0,0.85)";
+  g.fillRect(0,0,W,36);
+
+  // sanidade — barra que muda de cor
+  var sColor = sanidade > 60 ? "#40c060" : sanidade > 30 ? "#c0a020" : "#c02020";
+  g.fillStyle="#1a0a0a";
+  g.fillRect(10,8,120,18);
+  g.fillStyle=sColor;
+  g.fillRect(10,8,sanidade*1.2,18);
+  g.strokeStyle="#333";
+  g.lineWidth=1;
+  g.strokeRect(10,8,120,18);
+  g.fillStyle="#fff";
+  g.font="9px monospace";
+  g.fillText("SANIDADE",14,20);
+
+  // fitas
+  g.fillStyle="#4080c0";
+  g.font="bold 12px monospace";
+  g.fillText("FITAS: "+fitas+"/3", 145, 22);
+
+  // score
+  g.fillStyle="#ddc040";
+  g.font="bold 13px monospace";
+  g.textAlign="right";
+  g.fillText("SCORE: "+score, W-10, 22);
+  g.textAlign="left";
+
+  // REC
+  var recOn2 = Math.floor(frameCount/15)%2===0;
+  g.fillStyle=recOn2?"#ff2020":"#500000";
+  g.beginPath();
+  g.arc(W/2, 18, 5, 0, Math.PI*2);
+  g.fill();
+  g.fillStyle=recOn2?"#ff6060":"#800000";
+  g.font="bold 9px monospace";
+  g.textAlign="center";
+  g.fillText("REC", W/2+12, 22);
+  g.textAlign="left";
+}
+
+function drawMsg() {
+  if (msgTimer <= 0) return;
+  var a = Math.min(1, msgTimer/10);
+  g.fillStyle="rgba(0,0,0,"+(0.8*a)+")";
+  g.beginPath();
+  g.roundRect(W/2-200,H/2-20,400,34,6);
+  g.fill();
+  g.fillStyle=msgColor.replace(")",","+a+")").replace("rgb","rgba").replace("#","rgba(").split("").map(function(c,i){ return i===0?"rgba(":c; }).join("");;
+  // fallback simples
+  g.globalAlpha=a;
+  g.fillStyle=msgColor;
+  g.font="bold 12px monospace";
+  g.textAlign="center";
+  g.fillText(msg, W/2, H/2);
+  g.textAlign="left";
+  g.globalAlpha=1;
+}
+
+function drawSanityOverlay() {
+  // quanto menor a sanidade, mais distorcida fica a tela
+  if (sanidade < 60) {
+    var intensity = (60-sanidade)/60;
+    // vinheta roxa
+    var grd = g.createRadialGradient(W/2,H/2,H*0.2,W/2,H/2,H*0.8);
+    grd.addColorStop(0,"rgba(0,0,0,0)");
+    grd.addColorStop(1,"rgba(80,0,100,"+(intensity*0.7)+")");
+    g.fillStyle=grd;
+    g.fillRect(0,0,W,H);
+  }
+  if (sanidade < 30) {
+    // scanlines aparecem
+    var si = (30-sanidade)/30;
+    g.fillStyle="rgba(0,0,0,"+(si*0.15)+")";
+    for (var y=0;y<H;y+=3) {
+      g.fillRect(0,y,W,1);
+    }
+  }
+}
+
+function drawVignette() {
+  var grd = g.createRadialGradient(W/2,H/2,H*0.3,W/2,H/2,H*0.85);
+  grd.addColorStop(0,"rgba(0,0,0,0)");
+  grd.addColorStop(1,"rgba(0,0,0,0.75)");
+  g.fillStyle=grd;
+  g.fillRect(0,0,W,H);
+}
+
+function drawGrain() {
+  g.globalAlpha=0.06;
+  for (var i=0;i<400;i++) {
+    var gx=Math.random()*W, gy=Math.random()*H;
+    var gb=Math.random()*255|0;
+    g.fillStyle="rgb("+gb+","+gb+","+gb+")";
+    g.fillRect(gx,gy,1,1);
+  }
+  g.globalAlpha=1;
+}
+
+// ── TELAS ─────────────────────────────────────────────────────
+function drawMenu() {
+  g.fillStyle="#000";
+  g.fillRect(0,0,W,H);
+
+  // grain
+  drawGrain();
+
+  // título
+  g.fillStyle="rgba(200,160,255,0.9)";
+  g.font="bold 22px monospace";
+  g.textAlign="center";
+  g.fillText("ANTESQEUFIQUELOUCО", W/2, H/2-80);
+
+  g.fillStyle="rgba(120,80,180,0.7)";
+  g.font="12px monospace";
+  g.fillText("tem um inquilino chato morando na minha mente", W/2, H/2-52);
+  g.fillText("é o meu antigo que não quer olhar pra frente", W/2, H/2-36);
+
+  // pulsação do play
+  var pp = Math.sin(frameCount*0.08)*0.3+0.7;
+  g.fillStyle="rgba(200,160,255,"+pp+")";
+  g.font="bold 16px monospace";
+  g.fillText("[ PRESSIONE ENTER PARA COMEÇAR ]", W/2, H/2+40);
+
+  g.fillStyle="#444";
+  g.font="11px monospace";
+  g.fillText("WASD / SETAS — mover", W/2, H/2+80);
+  g.fillText("colete as fitas. chegue à porta. não enlouqueça.", W/2, H/2+98);
+  g.textAlign="left";
+
+  // vinheta
+  drawVignette();
+}
+
+function drawEndScreen() {
+  g.fillStyle="rgba(0,0,0,0.88)";
+  g.fillRect(0,0,W,H);
+  drawGrain();
+
+  var title, color;
+  if (state==="win") {
+    title = "VOCÊ SAIU DA MENTE";
+    color = "#80c870";
+  } else {
+    title = "A MENTE TE ENGOLIU";
+    color = "#c02040";
+  }
+
+  g.fillStyle=color;
+  g.font="bold 28px monospace";
+  g.textAlign="center";
+  g.fillText(title, W/2, H/2-50);
+
+  g.fillStyle="#ddc040";
+  g.font="bold 18px monospace";
+  g.fillText("SCORE: "+score, W/2, H/2);
+
+  g.fillStyle="#604080";
+  g.font="12px monospace";
+  g.fillText("\"o antigo não foi embora —", W/2, H/2+40);
+  g.fillText("ele só trocou de cômodo\"", W/2, H/2+58);
+
+  var pp=Math.sin(frameCount*0.1)*0.3+0.7;
+  g.fillStyle="rgba(180,140,220,"+pp+")";
+  g.font="13px monospace";
+  g.fillText("[ ENTER para jogar de novo ]", W/2, H/2+100);
+  g.textAlign="left";
+
+  drawVignette();
+}
+
+// ── LOOP PRINCIPAL ────────────────────────────────────────────
+function loop() {
+  frameCount++;
+  g.clearRect(0,0,W,H);
+
+  if (state==="menu") {
+    drawMenu();
+  } else if (state==="playing") {
+    update();
+    drawMap();
+    drawShadow();
+    drawPlayer();
+    drawParticles();
+    drawSanityOverlay();
+    drawVignette();
+    drawGrain();
+    drawHUD();
+    drawMsg();
+  } else {
+    drawEndScreen();
+  }
+
+  requestAnimationFrame(loop);
+}
+
+// ── RESET ─────────────────────────────────────────────────────
+function resetGame() {
+  map = [
+    [1,1,1,1,1,1,1,1,1,1,1,1,1,1,1],
+    [1,0,0,0,1,0,0,0,0,0,0,1,0,0,1],
+    [1,0,1,0,1,0,1,0,1,0,1,1,0,1,1],
+    [1,0,1,0,0,0,1,0,0,0,0,0,0,0,1],
+    [1,0,1,1,1,0,1,1,1,0,1,1,1,0,1],
+    [1,0,0,0,0,0,0,3,0,0,0,0,0,0,1],
+    [1,1,1,0,1,1,0,0,0,1,1,0,1,1,1],
+    [1,0,0,0,0,0,0,4,0,0,0,0,0,0,1],
+    [1,0,1,1,1,0,1,0,1,1,0,1,1,0,1],
+    [1,0,0,3,0,0,0,0,0,0,0,0,0,0,1],
+    [1,1,0,1,1,1,0,1,0,1,1,1,0,1,1],
+    [1,0,0,0,0,0,0,0,0,0,3,0,0,0,1],
+    [1,0,1,1,0,1,1,0,1,1,0,1,1,0,1],
+    [1,0,0,0,0,0,0,0,0,0,0,0,0,0,1],
+    [1,1,1,1,1,1,1,2,1,1,1,1,1,1,1]
+  ];
+  player={x:1,y:1};
+  shadow={x:13,y:13,rx:13*40+20,ry:13*40+20,speed:0.4,phase:0,aggro:false};
+  score=0; fitas=0; sanidade=100;
+  moveDelay=0; msgTimer=0; msg="";
+  particles=[]; micAtivado=false; frameCount=0;
+  state="playing";
+}
+
+// ── INPUT ─────────────────────────────────────────────────────
+document.addEventListener("keydown", function(e) {
+  keys[e.key]=true;
+  if (e.key==="Enter") {
+    if (state==="menu"||state==="win"||state==="dead") resetGame();
+  }
+  if (["ArrowUp","ArrowDown","ArrowLeft","ArrowRight"," "].includes(e.key)) e.preventDefault();
+});
+document.addEventListener("keyup", function(e) { keys[e.key]=false; });
+
+loop();
+</script>
+</body>
+</html>
